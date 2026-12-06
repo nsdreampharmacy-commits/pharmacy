@@ -26,6 +26,10 @@ header p{font-size:11px;opacity:0.85;margin-top:2px}
 .drug-name{font-size:13.5px;line-height:1.7;color:#1a1a2e}
 .drug-name+.drug-name{border-top:1px solid #f3f4f6;padding-top:4px}
 mark{background:#fef08a;border-radius:2px;padding:0 1px}
+.tabs{display:flex;gap:8px;margin-bottom:8px}
+.tab{flex:1;height:38px;border:1.5px solid #d1d5db;border-radius:10px;background:white;font-size:13px;font-weight:600;color:#374151;font-family:inherit}
+.tab.on{background:#1565c0;border-color:#1565c0;color:white}
+.unk-note{font-size:12px;color:#6b7280;text-align:center;margin-bottom:10px;line-height:1.6}
 </style>
 </head>
 <body>
@@ -36,6 +40,10 @@ mark{background:#fef08a;border-radius:2px;padding:0 1px}
 <div class="content">
   <div class="search-wrap">
     <input type="text" id="q" class="search-box" placeholder="성분명을 입력하세요 (예: 아스피린)" oninput="doSearch(this.value)">
+  </div>
+  <div class="tabs">
+    <button id="tab-search" class="tab on" onclick="showSearch()">🔍 성분 검색</button>
+    <button id="tab-unknown" class="tab" onclick="showUnknown()">❓ 성분 미확인 <span id="unk-count"></span></button>
   </div>
   <div class="status" id="status">불러오는 중...</div>
   <div id="result"><div class="hint">성분명을 입력하면<br>해당 성분이 든 약품 목록이 나옵니다</div></div>
@@ -57,17 +65,21 @@ async function cloudLoad(key, retriesLeft){
 }
 
 let entries = []; // [{name, ingredient}]
+let unknownList = []; // 성분 정보가 아직 없는 약품명
+let mode = 'search';
 const statusEl = document.getElementById('status');
 const resultEl = document.getElementById('result');
 
-function buildEntries(codeMap, ingMap, inStockSet){
+function buildEntries(codeMap, ingMap, customList){
   // codeMap: 약품명 -> 코드. 역으로 코드 -> 약품명도 만들어서, 성분데이터가 코드로 저장된 경우 이름을 찾음
   const codeToName = {};
   Object.keys(codeMap).forEach(name=>{ codeToName[codeMap[name]] = name; });
+  // 앱에서 "처음 사용 → 1군 등록"한 약은 drug_codes에 코드가 없어서 이름 대신 코드 숫자가 보이므로,
+  // 1군 등록 목록(custom_g1)의 코드->이름도 같이 사용
+  (customList||[]).forEach(c=>{ if(c && c.code && c.name && !codeToName[c.code]) codeToName[c.code] = c.name; });
   const list = [];
   Object.keys(ingMap).forEach(key=>{
-    // 재고가 있는 약만 검색되도록: 재고 목록에 없는(=재고 0이거나 더 이상 취급 안 하는) 약은 건너뜀
-    if(inStockSet && !inStockSet.has(key)) return;
+    // 우리 약국에서 한번이라도 쓴 약은 모두 1군/2군에 등록돼 있으므로 재고 여부와 상관없이 전부 검색 대상
     const ingredient = ingMap[key];
     const name = codeToName[key] || key; // 코드로 저장된 경우 이름으로 변환, 코드가 없으면 key 자체가 이름
     list.push({name, ingredient});
@@ -82,8 +94,8 @@ function render(){
 }
 
 async function loadAll(){
-  const [c1, c2, ing1, ing2, stockList] = await Promise.all([
-    cloudLoad('drug_codes_1'), cloudLoad('drug_codes_2'), cloudLoad('drug_ingredients_1'), cloudLoad('drug_ingredients_2'), cloudLoad('drug_in_stock')
+  const [c1, c2, ing1, ing2, customG1] = await Promise.all([
+    cloudLoad('drug_codes_1'), cloudLoad('drug_codes_2'), cloudLoad('drug_ingredients_1'), cloudLoad('drug_ingredients_2'), cloudLoad('custom_g1')
   ]);
   if(!ing1 && !ing2){
     statusEl.textContent = '클라우드에서 성분 데이터를 불러오지 못했습니다.';
@@ -92,11 +104,52 @@ async function loadAll(){
   }
   const codeMap = Object.assign({}, c1||{}, c2||{});
   const ing = Object.assign({}, ing1||{}, ing2||{});
-  const inStockSet = stockList ? new Set(stockList) : null;
-  entries = buildEntries(codeMap, ing, inStockSet);
+  const custom = Array.isArray(customG1) ? customG1 : [];
+  entries = buildEntries(codeMap, ing, custom);
+  // 1군 등록 항목(custom_g1)에 성분명이 같이 저장돼 있는 약은 성분표에 없어도 포함
+  const have = new Set(entries.map(e=>e.name));
+  custom.forEach(c=>{
+    if(!c || !c.name || !c.ingredient || have.has(c.name)) return;
+    entries.push({name: c.name, ingredient: c.ingredient});
+  });
+  unknownList = buildUnknown(codeMap, ing, custom);
   localStorage.setItem('ing_entries', JSON.stringify(entries));
+  localStorage.setItem('ing_unknown', JSON.stringify(unknownList));
   statusEl.classList.remove('err');
-  statusEl.textContent = `현재 재고 있는 약품 ${entries.length}개 중에서 검색`;
+  statusEl.textContent = `등록된 약품 ${entries.length}개 중에서 검색`;
+  document.getElementById('unk-count').textContent = `(${unknownList.length})`;
+  if(mode==='unknown') showUnknown();
+}
+
+// 우리 약국에 등록된 약(drug_codes + 1군 등록 목록) 중 성분 정보가 아직 없는 약 목록.
+// 브랜드명만 있어 이름에서 성분을 알 수 없는 약이 여기에 쌓임 → 어느 정도 쌓이면 일괄 조사해서 채움.
+function normalizeName(name){ return String(name).split('|')[0].split('(')[0].trim().split('_')[0].trim(); }
+function buildUnknown(codeMap, ingMap, customList){
+  const all = {}; // 약품명 -> 코드(없으면 '')
+  Object.keys(codeMap).forEach(n=>{ all[n] = codeMap[n]; });
+  customList.forEach(c=>{ if(c && c.name && !(c.name in all)) all[c.name] = c.code || ''; });
+  const customIng = {};
+  customList.forEach(c=>{ if(c && c.name && c.ingredient) customIng[c.name] = c.ingredient; });
+  const out = [];
+  Object.keys(all).forEach(name=>{
+    const code = all[name];
+    const known = (code && ingMap[code]!==undefined) || ingMap[name]!==undefined || ingMap[normalizeName(name)]!==undefined || customIng[name];
+    if(!known) out.push(name);
+  });
+  return out.sort((a,b)=>a.localeCompare(b));
+}
+
+function setMode(m){
+  mode = m;
+  document.getElementById('tab-search').classList.toggle('on', m==='search');
+  document.getElementById('tab-unknown').classList.toggle('on', m==='unknown');
+}
+function showSearch(){ setMode('search'); doSearch(document.getElementById('q').value); }
+function showUnknown(){
+  setMode('unknown');
+  if(!unknownList.length){ resultEl.innerHTML = '<div class="hint">성분 미확인 약품이 없습니다 👍</div>'; return; }
+  resultEl.innerHTML = `<div class="unk-note">성분 정보가 아직 없는 약품 <b>${unknownList.length}개</b><br>어느 정도 쌓이면 "성분 업데이트"를 요청하세요</div>` +
+    `<div class="group">` + unknownList.map(n=>`<div class="drug-name">${n}</div>`).join('') + `</div>`;
 }
 
 function highlight(text, q){
@@ -107,6 +160,7 @@ function highlight(text, q){
 }
 
 function doSearch(q){
+  if(mode!=='search') setMode('search');
   q = q.trim();
   if(!q){ resultEl.innerHTML = '<div class="hint">성분명을 입력하면<br>해당 성분이 든 약품 목록이 나옵니다</div>'; return; }
   const matched = entries.filter(e=>e.ingredient.includes(q));
